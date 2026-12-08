@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Cargo.toml says 0.4.3; not yet published to crates.io.
+
+### Added
+
+- **ingress** (feature `ingress`) - the ingress filter for
+  `canister_inspect_message`: a `Rule` for each method (`NotIngress`,
+  `Operator`, `SignedIn(max)`, `Member(max)`, `Query(max)`, `Open(max)`,
+  `Inspect`), a `Filter` trait for the canister's operators and its answers
+  on standing, `take` and `inspect_message` to run it, `http_request_less_body`
+  to read an `http_request_update` without copying its body, and
+  `against_did` / `stale` to hold the rules to a `.did` in tests.
+- **icrc21** (feature `icrc21`) - ICRC-21 consent messages and the ICRC-10
+  standards list: the types, `consent_message` over a canister's
+  descriptions (a method none describes is refused), and character-counted
+  wrapping for line displays.
+
 ## [0.4.2] - 2026-11-16
 
 No API changes. Canisters using the `candle` or `text-generation` features

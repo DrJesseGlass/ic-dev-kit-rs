@@ -27,6 +27,8 @@
 //! | `telemetry` | Canistergeek monitoring/logging | `canistergeek_ic_rust` |
 //! | `candle` | ML model traits and GGUF helpers | `candle-core`, `candle-nn` |
 //! | `text-generation` | LLM generation loop and tokenizer helpers | `candle`, `candle-transformers`, `tokenizers` |
+//! | `ingress` | Ingress filter (`canister_inspect_message`) by per-method rules | none |
+//! | `icrc21` | ICRC-21 consent messages and the ICRC-10 standards list | none |
 //!
 //! ## Modules
 //!
@@ -37,6 +39,9 @@
 //! - [`prelude`] - Glob-import of the commonly used items
 //! - `storage` - Type-safe stable storage (requires `storage`)
 //! - `telemetry` - Canistergeek integration (requires `telemetry`)
+//! - `ingress` - Which signed messages the canister takes in (requires
+//!   `ingress`)
+//! - `icrc21` - Consent messages for wallets that sign (requires `icrc21`)
 //! - `candle` - ML model traits and GGUF loading (requires `candle`)
 //! - `text_generation` - LLM generation loop (requires `text-generation`)
 //! - `model_server` - Ready-made LLM server and endpoint macro (requires
@@ -58,6 +63,12 @@ pub mod large_objects;
 
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
+
+#[cfg(feature = "ingress")]
+pub mod ingress;
+
+#[cfg(feature = "icrc21")]
+pub mod icrc21;
 
 #[cfg(feature = "storage")]
 pub mod storage;

@@ -59,6 +59,8 @@ and register a custom entropy source (IC canisters typically seed from
 | `telemetry` | Canistergeek monitoring/logging | `canistergeek_ic_rust` |
 | `candle` | ML model traits and GGUF helpers | `candle-core`, `candle-nn` |
 | `text-generation` | LLM generation loop and tokenizer helpers | `candle`, `candle-transformers`, `tokenizers` |
+| `ingress` | Ingress filter (`canister_inspect_message`) by per-method rules | none |
+| `icrc21` | ICRC-21 consent messages and the ICRC-10 standards list | none |
 
 The `model_server` module (ready-made LLM server plus `generate_model_endpoints!`)
 is compiled only when **both** `text-generation` and `storage` are enabled.
@@ -371,6 +373,88 @@ instruction budget (`text_generation::INSTRUCTION_LIMIT`); the response says
 which. Remember the `getrandom` note in the installation section for wasm
 builds. Invoke `ic_cdk::export_candid!()` in the same module as these macros.
 
+### 8. Ingress Filter (requires `ingress`)
+
+A canister pays for every ingress message it accepts, by its bytes, even one
+its guard then refuses. `ingress` refuses such messages in
+`canister_inspect_message`, before the charge: each method gets a `Rule`, and
+a method without one is refused. It is not an access check (a replica may
+skip it, and a canister's call never passes through it); every guard stays
+where it is.
+
+```rust
+use candid::Principal;
+use ic_dev_kit_rs::ingress::{self, Filter, Rule::{self, *}};
+
+const RULES: &[(&str, Rule)] = &[
+    ("notify", NotIngress("only the ledger may call this")), // canisters only
+    ("set_config", Operator),                                // any size
+    ("create_poll", SignedIn(4 << 10)),                      // then `signed_in`
+    ("vote", Member(1 << 10)),                               // then `member`
+    ("get_poll", Query(1 << 10)),                            // anyone, small
+];
+
+struct Polls;
+
+impl Filter for Polls {
+    fn rule(&self, method: &str) -> Option<Rule> {
+        ingress::find(RULES, method)
+    }
+    fn is_operator(&self, who: &Principal) -> bool {
+        ic_cdk::api::is_controller(who)
+    }
+    fn member(&self, method: &str, who: &Principal, poll: &str) -> Result<(), String> {
+        // `vote`'s first argument names the poll: is `who` one of its voters?
+        Err(format!("{method}: {who} has no vote in {poll}"))
+    }
+}
+
+#[ic_cdk::inspect_message]
+fn inspect_message() {
+    ingress::inspect_message(&Polls);
+}
+```
+
+`Open(max)` is an update anyone may send (an ICRC-21 consent message), and
+`Inspect` leaves the message to the canister's own `Filter::inspect` (an
+`http_request_update` that carries a token, read with
+`http_request_less_body`). A canister's tests hold the rules to its `.did`
+with `against_did` and `stale`.
+
+### 9. ICRC-21 Consent Messages (requires `icrc21`)
+
+A wallet that signs for its user asks the canister what a call does before it
+signs it. Describe each method, and a method no description covers is refused
+rather than signed blind:
+
+```rust
+use ic_dev_kit_rs::icrc21::{self, args, ConsentMessageRequest, ConsentMessageResponse,
+    Icrc21Error, Standard};
+
+fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>> {
+    Some(match method {
+        "vote" => args::<(String, bool)>(arg, method).map(|(poll, yes)| {
+            format!("Vote {} on the poll \"{poll}\".", if yes { "yes" } else { "no" })
+        }),
+        _ => return None,
+    })
+}
+
+#[ic_cdk::update]
+fn icrc21_canister_call_consent_message(req: ConsentMessageRequest) -> ConsentMessageResponse {
+    icrc21::consent_message(req, "polls", &[describe])
+}
+
+#[ic_cdk::query]
+fn icrc10_supported_standards() -> Vec<Standard> {
+    icrc21::supported_standards()
+}
+```
+
+Line displays (hardware wallets) get the text wrapped at words into pages;
+widths are counted in characters, so a non-ASCII argument cannot trap the
+call.
+
 ## Upgrade Persistence
 
 `auth` and `telemetry` keep their state on the Wasm heap, which an upgrade
@@ -529,6 +613,31 @@ All functions take an `owner: Principal` as their first argument (use
 | `init_from_bytes(Option<Vec<u8>>)` / `init_from_saved(...)` | Restore from saved bytes / decoded parts |
 
 The Canistergeek crate is re-exported as `telemetry::canistergeek_ic_rust`.
+
+### `ingress` (feature: `ingress`)
+
+| Item | Description |
+|------|-------------|
+| `Rule` | `NotIngress(why)`, `Operator`, `SignedIn(max)`, `Member(max)`, `Query(max)`, `Open(max)`, `Inspect` |
+| `Filter` | The canister's rules, operators, and `signed_in` / `member` / `inspect` answers (refused by default) |
+| `take(&impl Filter, method, &caller, arg)` | Is the message taken? `Err` is the refusal |
+| `inspect_message(&impl Filter)` | Run `take` on the current message: accept, or trap with the refusal |
+| `find(rules, method)` | A method's rule in a list |
+| `first_text(arg)` | A call's first argument, when it is a text |
+| `taken_in(&caller)` | Did the message come through a filter (anyone but a canister)? |
+| `http_request_less_body(arg)` | An `http_request_update` argument's request, its body stepped over, and the body's length |
+| `against_did(did, rule)` / `stale(did, rules)` | Test helpers: the rules and the `.did` agree |
+
+### `icrc21` (feature: `icrc21`)
+
+| Item | Description |
+|------|-------------|
+| `consent_message(req, canister, &[Describe])` | The answer to `icrc21_canister_call_consent_message` |
+| `Describe` | `fn(method, arg) -> Option<Result<String, Icrc21Error>>`: `None` for a method it does not describe |
+| `args::<T>(arg, method)` | Decode a call's arguments, or the error the wallet shows |
+| `unavailable(method, why)` | A call the method would refuse, not described |
+| `prefix(s, n)` / `paginate(text, width, per_page)` | Trim and wrap by characters, never bytes |
+| `supported_standards()` / `Standard::icrc(n)` | The ICRC-10 list: ICRC-10 and ICRC-21 |
 
 ## Macros
 

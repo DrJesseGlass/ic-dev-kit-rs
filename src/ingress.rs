@@ -211,10 +211,16 @@ pub fn find(rules: &[(&str, Rule)], method: &str) -> Option<Rule> {
 /// What is wrong between a canister's `.did` and its rules, for its tests:
 /// a method the service declares with no rule, which the filter would
 /// refuse; a query that is not a [`Rule::Query`] or an operator's, or an
-/// update that is a [`Rule::Query`]. Empty when they agree.
+/// update that is a [`Rule::Query`]. Empty when they agree. A `.did` this
+/// cannot read, one with no service say, is wrong too: it is not taken for
+/// a service without methods.
 pub fn against_did(did: &str, rule: impl Fn(&str) -> Option<Rule>) -> Vec<String> {
+    let methods = match did_methods(did) {
+        Ok(methods) => methods,
+        Err(e) => return vec![e],
+    };
     let mut wrong = Vec::new();
-    for (method, query) in did_methods(did) {
+    for (method, query) in methods {
         match rule(&method) {
             None => wrong.push(format!("{method} has no rule")),
             Some(r @ Rule::Query(_)) if !query => {
@@ -229,9 +235,13 @@ pub fn against_did(did: &str, rule: impl Fn(&str) -> Option<Rule>) -> Vec<String
 }
 
 /// The rules of a list that name no method of the `.did`, or name one twice.
-/// Empty when there are none.
+/// Empty when there are none. A `.did` this cannot read is wrong, as for
+/// [`against_did`].
 pub fn stale(did: &str, rules: &[(&str, Rule)]) -> Vec<String> {
-    let declared: Vec<String> = did_methods(did).into_iter().map(|(m, _)| m).collect();
+    let declared: Vec<String> = match did_methods(did) {
+        Ok(methods) => methods.into_iter().map(|(m, _)| m).collect(),
+        Err(e) => return vec![e],
+    };
     let mut wrong = Vec::new();
     for (i, (name, _)) in rules.iter().enumerate() {
         if !declared.iter().any(|m| m == name) {
@@ -244,21 +254,186 @@ pub fn stale(did: &str, rules: &[(&str, Rule)]) -> Vec<String> {
     wrong
 }
 
-/// The methods a `.did`'s service declares, each with whether it is a query:
-/// its lines of the form `  name : (...) -> (...) query;`.
-fn did_methods(did: &str) -> Vec<(String, bool)> {
-    let service = did.find("\nservice").map(|at| &did[at..]).unwrap_or("");
-    service
-        .lines()
-        .filter_map(|line| {
-            let (name, rest) = line.strip_prefix("  ")?.split_once(" : ")?;
-            let named = !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-            named.then(|| (name.to_string(), rest.trim_end().ends_with(" query;")))
+/// The methods a `.did`'s service declares, each with whether it is a query
+/// (`query` or `composite_query`), read as Candid reads them: any name,
+/// quoted or not, and a declaration over as many lines as it takes, its
+/// comments skipped. A service, or a method's type, may be a type's name.
+/// `Err` for a `.did` this cannot read, one with no service among them.
+fn did_methods(did: &str) -> Result<Vec<(String, bool)>, String> {
+    use Token::{Name, Punct, Text};
+    let tokens = tokens(did)?;
+    let defs = declarations(&tokens);
+    let actor = defs
+        .iter()
+        .copied()
+        .find_map(|d| match d {
+            [Name("service"), rest @ ..] => Some(rest),
+            _ => None,
+        })
+        .ok_or("the .did declares no service")?;
+    // `service name? : (init args) -> ...`
+    let ty = match actor {
+        [Name(_), Punct(b':'), ty @ ..] | [Punct(b':'), ty @ ..] => past_arrow(ty),
+        _ => return Err("the .did's service is not `service : ...`".into()),
+    };
+    let body = match written(&defs, ty)? {
+        [Punct(b'{'), body @ .., Punct(b'}')]
+        | [Name("service"), Punct(b'{'), body @ .., Punct(b'}')] => body,
+        _ => return Err("the .did's service is not `{ ... }`, or a type that is".into()),
+    };
+    declarations(body)
+        .into_iter()
+        .map(|method| {
+            let (name, ty) = match method {
+                [Name(name), Punct(b':'), ty @ ..] => (*name, ty),
+                [Text(name), Punct(b':'), ty @ ..] if !name.contains('\\') => (*name, ty),
+                [Text(name), ..] => {
+                    return Err(format!(
+                        "the .did quotes a method with an escape: \"{name}\""
+                    ))
+                }
+                _ => return Err("the .did's service has a declaration not `name : type`".into()),
+            };
+            let ty = written(&defs, ty)?;
+            let ty = ty.strip_prefix(&[Name("func")][..]).unwrap_or(ty);
+            Ok((name.to_string(), is_query(ty)))
         })
         .collect()
+}
+
+/// A token of a `.did`. Its spaces and comments are not tokens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Token<'a> {
+    /// A keyword, a name, or a number.
+    Name(&'a str),
+    /// A quoted name, as it is between its quotes.
+    Text(&'a str),
+    /// Any other character: `:`, `;`, `(`, `-`, `>` and the rest.
+    Punct(u8),
+}
+
+/// The tokens of a `.did`.
+fn tokens(did: &str) -> Result<Vec<Token<'_>>, String> {
+    let b = did.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        i += 1;
+        match b[start] {
+            c if c.is_ascii_whitespace() => {}
+            b'/' if b.get(i) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            // Candid's block comments nest.
+            b'/' if b.get(i) == Some(&b'*') => {
+                let mut depth = 1;
+                i += 1;
+                while depth > 0 {
+                    match b.get(i..i + 2) {
+                        Some(b"/*") => (depth, i) = (depth + 1, i + 2),
+                        Some(b"*/") => (depth, i) = (depth - 1, i + 2),
+                        Some(_) => i += 1,
+                        None => return Err("the .did has a comment that is not closed".into()),
+                    }
+                }
+            }
+            b'"' => {
+                loop {
+                    match b.get(i) {
+                        Some(b'"') => break,
+                        Some(b'\\') => i += 2,
+                        Some(_) => i += 1,
+                        None => return Err("the .did has a quote that is not closed".into()),
+                    }
+                }
+                out.push(Token::Text(&did[start + 1..i]));
+                i += 1;
+            }
+            c if c.is_ascii_alphanumeric() || c == b'_' => {
+                while b
+                    .get(i)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                {
+                    i += 1;
+                }
+                out.push(Token::Name(&did[start..i]));
+            }
+            c => out.push(Token::Punct(c)),
+        }
+    }
+    Ok(out)
+}
+
+/// How deep within brackets each token is, counted after it.
+fn depths<'t, 'a>(tokens: &'t [Token<'a>]) -> impl Iterator<Item = (usize, &'t Token<'a>, i32)> {
+    tokens.iter().enumerate().scan(0, |depth, (i, t)| {
+        match t {
+            Token::Punct(b'(' | b'{') => *depth += 1,
+            Token::Punct(b')' | b'}') => *depth -= 1,
+            _ => {}
+        }
+        Some((i, t, *depth))
+    })
+}
+
+/// The declarations of a list, between its `;`s outside brackets; none
+/// empty.
+fn declarations<'t, 'a>(tokens: &'t [Token<'a>]) -> Vec<&'t [Token<'a>]> {
+    let mut parts = Vec::new();
+    let mut from = 0;
+    for (i, t, depth) in depths(tokens) {
+        if depth == 0 && *t == Token::Punct(b';') {
+            parts.push(&tokens[from..i]);
+            from = i + 1;
+        }
+    }
+    parts.push(&tokens[from..]);
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+/// A service's type past its init arguments, `(...) ->`, if it has them.
+fn past_arrow<'t, 'a>(ty: &'t [Token<'a>]) -> &'t [Token<'a>] {
+    depths(ty)
+        .find(|&(i, t, depth)| {
+            depth == 0 && *t == Token::Punct(b'-') && ty.get(i + 1) == Some(&Token::Punct(b'>'))
+        })
+        .map_or(ty, |(i, _, _)| &ty[i + 2..])
+}
+
+/// A type as it is written, past the type names that stand for it.
+fn written<'t, 'a>(
+    defs: &[&'t [Token<'a>]],
+    mut ty: &'t [Token<'a>],
+) -> Result<&'t [Token<'a>], String> {
+    for _ in 0..=defs.len() {
+        let [Token::Name(name)] = ty else {
+            return Ok(ty);
+        };
+        ty = defs
+            .iter()
+            .copied()
+            .find_map(|d| match d {
+                [Token::Name("type"), Token::Name(n), Token::Punct(b'='), def @ ..]
+                    if n == name =>
+                {
+                    Some(def)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("the .did does not define {name}"))?;
+    }
+    Err("the .did's types name each other in a ring".into())
+}
+
+/// Is a function type a query: `query` or `composite_query` outside its
+/// brackets, where its annotations are?
+fn is_query(ty: &[Token]) -> bool {
+    depths(ty)
+        .any(|(_, t, depth)| depth == 0 && matches!(t, Token::Name("query" | "composite_query")))
 }
 
 /// The request of an `http_request_update` argument without its body, which
@@ -530,6 +705,90 @@ mod tests {
             stale(DID, &more),
             ["gone is not in the .did", "read is listed twice"]
         );
+    }
+
+    /// Candid as `export_candid!` writes it, a wrapped line and names in
+    /// camelCase among it, and as a person might: comments, quoted names,
+    /// types that stand for a service or a method.
+    const WRITTEN: &str = r#"type Named = func (text) -> () query;
+type Actor = Service;
+type Service = service {
+  getCanisterLog : (CanisterLogRequest) -> (opt CanisterLogResponse) query;
+  getCanistergeekInformation : (GetInformationRequest) -> (
+      GetInformationResponse,
+    ) query;
+  // a comment; with (brackets) and a query in it
+  updateCanistergeekInformation : (record { query : text; "a;b" : nat }) -> ();
+  /* one /* within */ another */ "quoted name" : () -> () composite_query;
+  named : Named;
+  v2 : () -> () oneway;
+};
+service : (record { mode : text }) -> Actor
+"#;
+
+    #[test]
+    fn a_did_is_read_as_candid_reads_it() {
+        let methods = did_methods(WRITTEN).unwrap();
+        let methods: Vec<(&str, bool)> = methods.iter().map(|(m, q)| (m.as_str(), *q)).collect();
+        assert_eq!(
+            methods,
+            [
+                ("getCanisterLog", true),
+                ("getCanistergeekInformation", true),
+                ("updateCanistergeekInformation", false),
+                ("quoted name", true),
+                ("named", true),
+                ("v2", false),
+            ]
+        );
+        // The service on the first line, its last method without a `;`.
+        let did = "service : { greet : (text) -> (text) query }";
+        assert_eq!(did_methods(did).unwrap(), [("greet".to_string(), true)]);
+        // Each is held to its rule.
+        let rules = [
+            ("getCanisterLog", Query(10)),
+            ("getCanistergeekInformation", Query(10)),
+            ("updateCanistergeekInformation", Operator),
+            ("quoted name", Query(10)),
+            ("named", Query(10)),
+            ("v2", SignedIn(10)),
+        ];
+        assert_eq!(
+            against_did(WRITTEN, |m| find(&rules, m)),
+            Vec::<String>::new()
+        );
+        assert_eq!(stale(WRITTEN, &rules), Vec::<String>::new());
+        assert_eq!(
+            against_did(WRITTEN, |m| find(&rules[1..], m)),
+            ["getCanisterLog has no rule"]
+        );
+    }
+
+    #[test]
+    fn a_did_this_cannot_read_is_wrong_not_empty() {
+        let rules = [("read", Query(10))];
+        for (did, e) in [
+            ("type T = text;\n", "the .did declares no service"),
+            (
+                "service : { m : Missing }",
+                "the .did does not define Missing",
+            ),
+            (
+                "type A = B;\ntype B = A;\nservice : A\n",
+                "the .did's types name each other in a ring",
+            ),
+            (
+                r#"service : { "a\nb" : () -> () }"#,
+                r#"the .did quotes a method with an escape: "a\nb""#,
+            ),
+            (
+                "service : { /* open }",
+                "the .did has a comment that is not closed",
+            ),
+        ] {
+            assert_eq!(against_did(did, |m| find(&rules, m)), [e], "{did}");
+            assert_eq!(stale(did, &rules), [e], "{did}");
+        }
     }
 
     /// The gateway's record as it sends it, with a field this side does not

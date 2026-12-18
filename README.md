@@ -689,11 +689,11 @@ in `tests/fixtures/` and are `include!`d by the doctests too.
 
 ## Reporting
 
-A bug: https://github.com/DrJesseGlass/ic-dev-kit-rs/issues/new.
+A bug: https://github.com/attested-labs/ic-dev-kit-rs/issues/new.
 
 A security problem: privately, never in a public issue, at
-https://github.com/DrJesseGlass/ic-dev-kit-rs/security/advisories/new.
-[SECURITY.md](https://github.com/DrJesseGlass/ic-dev-kit-rs/blob/main/SECURITY.md)
+https://github.com/attested-labs/ic-dev-kit-rs/security/advisories/new.
+[SECURITY.md](https://github.com/attested-labs/ic-dev-kit-rs/blob/main/SECURITY.md)
 says what is in scope.
 
 ## License
